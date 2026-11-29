@@ -237,6 +237,12 @@ export const events = serviceSchema.table(
     lastSeenAt: pg.timestamp('last_seen_at', { withTimezone: true }).notNull(),
     resolvedAt: pg.timestamp('resolved_at', { withTimezone: true }),
     resolution: pg.jsonb('resolution').$type<Record<string, unknown>>(),
+    /** Id of the `alert.resolved.v1` announcing the resolution (migration 0003, K6). */
+    resolutionEventId: pg.uuid('resolution_event_id'),
+    /** When JetStream stored that event; `null` while not confirmed. */
+    resolutionAnnouncedAt: pg.timestamp('resolution_announced_at', {
+      withTimezone: true,
+    }),
     reviewedBy: pg.uuid('reviewed_by'),
     reviewedAt: pg.timestamp('reviewed_at', { withTimezone: true }),
     note: pg.text('note'),
@@ -255,6 +261,12 @@ export const events = serviceSchema.table(
       .on(table.relatedMmsi, table.time.desc())
       .where(sql`related_mmsi IS NOT NULL`),
     pg.index('events_type_time_idx').on(table.type, table.time.desc()),
+    pg
+      .index('events_unannounced_idx')
+      .on(table.resolvedAt)
+      .where(
+        sql`resolution_event_id IS NOT NULL AND resolution_announced_at IS NULL`,
+      ),
   ],
 );
 

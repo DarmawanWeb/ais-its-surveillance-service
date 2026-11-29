@@ -364,6 +364,21 @@ describe('surveillance API: events, review, tenancy, heatmap, stats, seeds', () 
         note: 'Verified with patrol',
       },
     });
+    // The name of the time (kit 0.3.1): the event's type and vessel.
+    const event = confirmed.json<{
+      type: string;
+      mmsi: number;
+      vesselName: string | null;
+    }>();
+    expect(parsed.success && parsed.envelope.data).toMatchObject({
+      labels: {
+        targetLabel: `${event.type} — ${
+          event.vesselName === null
+            ? `MMSI ${String(event.mmsi)}`
+            : `${event.vesselName} (MMSI ${String(event.mmsi)})`
+        }`,
+      },
+    });
 
     // A verdict without a note keeps the patrol's note …
     const dismissed = await service.app.inject({

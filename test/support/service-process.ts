@@ -101,6 +101,8 @@ export interface ServiceProcess {
   metric(name: string, label?: string): Promise<number>;
   /** `SIGTERM` (resumed first), then `SIGKILL` after 30 s. */
   stop(): Promise<void>;
+  /** `SIGKILL` at once (a crash: no shutdown hook runs). */
+  kill(): Promise<void>;
 }
 
 /**
@@ -194,5 +196,10 @@ export async function startServiceProcess(
         .reduce((sum, line) => sum + Number(line.split(' ').pop()), 0);
     },
     stop,
+    kill: async () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      child.kill('SIGKILL');
+      await exited;
+    },
   };
 }

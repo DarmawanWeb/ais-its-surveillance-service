@@ -137,6 +137,8 @@ export class EventsService {
         action: 'surveillance_event.review',
         targetType: 'surveillance_event',
         targetId: id,
+        // The name of the time (kit 0.3.1 K5): type and vessel, as reviewers saw them.
+        labels: { targetLabel: eventLabel(after) },
         meta: {
           type: after.type,
           mmsi: after.mmsi,
@@ -153,4 +155,15 @@ export class EventsService {
     );
     return toEventDto(after);
   }
+}
+
+/** An event's audit label: its type and vessel, e.g. `geofence — KM Sinar Bahari (MMSI 525005223)`. */
+export function eventLabel(
+  event: Pick<SurveillanceEventView, 'type' | 'mmsi' | 'vesselName'>,
+): string {
+  const vessel =
+    event.vesselName === null
+      ? `MMSI ${String(event.mmsi)}`
+      : `${event.vesselName} (MMSI ${String(event.mmsi)})`;
+  return `${event.type} — ${vessel}`;
 }

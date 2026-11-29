@@ -4,6 +4,8 @@ import type {
   AlertResolution,
   AlertUpdate,
   OpenAlert,
+  PublishedResolution,
+  UnannouncedResolution,
 } from '@darmawanweb/ais-its-nest/analytics';
 import {
   type Database,
@@ -12,7 +14,17 @@ import {
   rowDateOrNull,
 } from '@darmawanweb/ais-its-nest/db';
 import { Injectable } from '@nestjs/common';
-import { and, asc, desc, eq, isNull, ne, sql } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  isNotNull,
+  isNull,
+  ne,
+  sql,
+} from 'drizzle-orm';
 
 import * as schema from '../db/schema.js';
 import { RESOLUTION_REASONS, resolutionCodeOf } from '../domain/messages.js';
@@ -144,6 +156,9 @@ export class DetectorEventsRepository implements AlertPersistence {
               status: sql`CASE WHEN ${events.status} = 'resolved' THEN 'open' ELSE ${events.status} END`,
               resolvedAt: null,
               resolution: null,
+              // The resolution is void: nothing is left to announce (K6).
+              resolutionEventId: null,
+              resolutionAnnouncedAt: null,
             }
           : {}),
       })
@@ -190,7 +205,12 @@ export class DetectorEventsRepository implements AlertPersistence {
     await this.db.transaction(async (tx) => {
       const ended = await tx
         .update(events)
-        .set(end(stored))
+        .set({
+          ...end(stored),
+          // The event that will announce it (K6): loadUnannounced until confirmed.
+          resolutionEventId: resolution.eventId ?? null,
+          resolutionAnnouncedAt: null,
+        })
         .where(and(eq(events.id, alertId), isNull(events.resolvedAt)))
         .returning({ id: events.id });
       if (ended.length === 0) return;
@@ -198,6 +218,65 @@ export class DetectorEventsRepository implements AlertPersistence {
         .update(events)
         .set(end({ ...stored, duplicateOf: alertId }))
         .where(and(eq(events.dedupKey, dedupKey), isNull(events.resolvedAt)));
+    });
+  }
+
+  /**
+   * JetStream stored the `alert.resolved.v1` of a resolution: it is
+   * announced, {@link loadUnannounced} no longer returns it. Matched by the
+   * event id, so the confirmation of an earlier resolution never marks a
+   * later one of a reopened row.
+   */
+  async onResolutionPublished(resolution: PublishedResolution): Promise<void> {
+    await this.db
+      .update(events)
+      .set({ resolutionAnnouncedAt: sql`now()` })
+      .where(
+        and(
+          eq(events.id, resolution.alertId),
+          eq(events.resolutionEventId, resolution.eventId),
+          isNull(events.resolutionAnnouncedAt),
+        ),
+      );
+  }
+
+  /**
+   * Detector resolutions of the last day recorded with an event id whose
+   * announcement was never confirmed (a crash or a lost role within the
+   * cooldown), mapped like {@link loadOpen}: the runner announces them at
+   * once, with their stored event id, when this instance becomes active
+   * (consumers deduplicate a copy the lost instance did publish).
+   */
+  async loadUnannounced(): Promise<readonly UnannouncedResolution[]> {
+    const rows = await this.db
+      .select({
+        ...OPEN_ALERT_COLUMNS,
+        resolvedAt: events.resolvedAt,
+        resolution: events.resolution,
+        resolutionEventId: events.resolutionEventId,
+      })
+      .from(events)
+      .where(
+        and(
+          // The partial index events_unannounced_idx finds them.
+          isNotNull(events.resolutionEventId),
+          isNull(events.resolutionAnnouncedAt),
+          gt(events.resolvedAt, sql`now() - interval '1 day'`),
+        ),
+      )
+      .orderBy(asc(events.resolvedAt));
+    return rows.flatMap((row) => {
+      if (row.resolutionEventId === null || row.resolvedAt === null) return [];
+      const { reason, ...data } = row.resolution ?? {};
+      return [
+        {
+          alert: toOpenAlert(row),
+          resolvedAt: row.resolvedAt,
+          reason: typeof reason === 'string' ? reason : null,
+          data,
+          eventId: row.resolutionEventId,
+        },
+      ];
     });
   }
 

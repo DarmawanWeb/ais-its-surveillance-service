@@ -6,6 +6,62 @@ All notable changes to `ais-its-surveillance-service` are documented in this fil
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-29
+
+Upgrade to `@darmawanweb/ais-its-contracts` 0.4.1 and `@darmawanweb/ais-its-nest` 0.3.1 (kit
+patch K1–K9), which fixes the two exclusive-consumer problems this service reported, with the
+optional resolution hooks (K6) and audit labels (K5). **Rolling update from 0.2.0**: migration
+`0003_resolution_announcements` only adds nullable columns and a partial index (no rewrite);
+0.2.0 and 0.2.1 instances share the durables (a 0.2.0 instance keeps the old pause behaviour until
+it is replaced, the `AlertKeyLock` still covers it).
+
+### Added
+
+- `LICENSE` (Private License, as the other AIS Maritime Intelligence repositories) and a
+  _License_ section in the README.
+- **Resolutions a crash would lose** (K6): `events.resolution_event_id` (the id of the
+  `alert.resolved.v1` the SDK assigned when the occurrence ended, stored by `onResolved`, cleared
+  when the occurrence reopens) and `resolution_announced_at` (`onResolutionPublished`, matched by
+  alert id and event id); `loadUnannounced` returns the resolved, unannounced rows of the last day.
+  An instance that crashes or loses its role within the alert cooldown no longer loses the
+  announcement: the next active instance announces it at once on activation with the stored event
+  id; a re-raise afterwards opens a new occurrence. Migration `0003_resolution_announcements`
+  (columns and the partial index `events_unannounced_idx`).
+- Audit records of `PATCH /surveillance/events/:id` carry the event's label of the time
+  (`audit.recorded.v1` `labels.targetLabel` = `<type> — <vessel> (MMSI n)`, K5).
+
+### Changed
+
+- Dependencies: `@darmawanweb/ais-its-contracts` `^0.4.1` and `@darmawanweb/ais-its-nest`
+  `^0.3.1` (one copy of each). An active instance cut off from NATS now gives its pin up within
+  `pinContactTimeoutMs(pinnedTtlMs)` (half the TTL, `contact_lost`) and its ticks stop at once;
+  positions buffered across a pause (`SIGSTOP`, a blocked event loop; `paused`) are handed back
+  (or left to the server's redelivery once their ack deadline passed) instead of being handled
+  under the old pin, and the activation reload runs before any dispatch. New metric
+  `aisits_events_consumer_deactivations_total{consumer,reason}`. The `AlertKeyLock` alignment is
+  kept (a handler running when the process stopped). The NATS drain at shutdown is bounded.
+- NATS credentials (kit `^0.3.2` with contracts `^0.4.2`, kit UPGRADING 0.3.1 -> 0.3.2; one copy
+  of each in the lockfile): `NATS_USER` + `NATS_PASSWORD`, `NATS_TOKEN`, `NATS_CREDS_FILE` or
+  `NATS_NKEY_SEED`, and `NATS_TLS_CA_FILE` for a private CA (README _Configuration_,
+  `.env.example`). The startup line names the method; a production instance without credentials
+  logs a warning at connect (`NATS_ALLOW_ANONYMOUS=true` for a bus protected otherwise). No code
+  change.
+- `Dockerfile`: the `node:24-alpine` base image is pinned by digest (Dependabot's `docker`
+  updates move it).
+- README _Platform issues_: problems (1) and (2) replaced by the kit behaviour; the known
+  limitation "a crash between a resolution and the end of its cooldown loses that
+  `alert.resolved.v1`" is gone (the next active instance announces it).
+
+### Verified
+
+- `test/ha.int.test.ts`, `SIGSTOP` case (now with `ALERT_COOLDOWN_MIN=0`): the resumed process
+  deactivates (`aisits_events_consumer_deactivations_total{reason="paused"}` is 1), handles none
+  of its buffered positions, ticks, raises and resolves nothing (detector metrics unchanged, no
+  second activation), and each key has one row, one `alert.raised.v1` and one
+  `alert.resolved.v1`. New case: an active process ends an occurrence and is killed (`SIGKILL`)
+  within a 5-minute cooldown; the next active instance announces the resolution once on
+  activation with the stored `resolution_event_id`.
+
 ## [0.2.0] - 2026-11-22
 
 Upgrade to `@darmawanweb/ais-its-contracts` 0.4.0 and `@darmawanweb/ais-its-nest` 0.3.0 (the
@@ -183,6 +239,7 @@ close inbox alerts.
   `aisits_surveillance_transhipment_analyses_total{outcome}` and
   `aisits_surveillance_transhipment_pairs{status}`, next to the SDK detector metrics.
 
-[Unreleased]: https://github.com/DarmawanWeb/ais-its-surveillance-service/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/DarmawanWeb/ais-its-surveillance-service/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/DarmawanWeb/ais-its-surveillance-service/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/DarmawanWeb/ais-its-surveillance-service/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/DarmawanWeb/ais-its-surveillance-service/releases/tag/v0.1.0
