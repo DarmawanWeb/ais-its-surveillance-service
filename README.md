@@ -101,19 +101,20 @@ flowchart LR
   (`src/detectors/shared/alert-key-lock.ts`): inside the key's `AlertEmitter.withKey` turn it
   takes a per-`dedupKey` PostgreSQL advisory lock and aligns the key with `events` (`replaceOpen`
   adopts an occurrence another instance opened, `forget` drops one it ended) before acting, so
-  even a former active instance that still ticks (cut off from NATS, see _Operations_) never
-  opens one occurrence twice. Zone changes reach every instance; only the active one ends
+  even a handler that was still running when its instance lost the role never opens one
+  occurrence twice (kit 0.3.1 stops the ticks of an instance cut off from NATS or paused, see
+  _Operations_). Zone changes reach every instance; only the active one ends
   geofence occurrences (`context.isActive()`).
 - **Position transitions**: a position-driven raise that would publish — a new occurrence or an
   escalation of geofence, anomaly or fishing — runs through `AlertKeyLock.raiseFromPosition`:
-  under the key's lock the key is aligned with `events` first, so an instance that resumes after
-  a pause longer than the pinned TTL (`SIGSTOP`, a blocked event loop) and still handles the
-  positions it had buffered adopts the occurrence the instance that took over opened instead of
-  opening a second one; a key without an open occurrence is raised only when its latest
-  occurrence ended before the position (`resolved_at` < position time), so a stale buffered
-  position never reopens what the other instance already ended. Signals of an open occurrence
-  that do not escalate, and resolutions, take no lock. The kit does not re-check the pin of
-  messages buffered across such a pause (see _Operations_, _Platform issues_).
+  under the key's lock the key is aligned with `events` first, so a handler still running when its
+  instance lost the role (a pause or a lost link right in the middle of a position) adopts the
+  occurrence the instance that took over opened instead of opening a second one; a key without an
+  open occurrence is raised only when its latest occurrence ended before the position
+  (`resolved_at` < position time), so a stale position never reopens what the other instance
+  already ended. Signals of an open occurrence that do not escalate, and resolutions, take no
+  lock. Since kit 0.3.1 positions buffered across a pause are not handled under the old pin at all
+  (see _Operations_, _Platform issues_).
 - **Resolutions** are published as `alert.resolved.v1` on the raise's subject once the alert
   cooldown (`ALERT_COOLDOWN_MIN`, 10 min) since the occurrence's last publication has passed — at
   once when it has, else by the SDK's 30 s housekeeping — so an inbox alert closes at most the
@@ -205,21 +206,27 @@ Schema `surveillance`, owned by `surveillance_svc`; [`migrations/`](migrations) 
 and checksummed (never edit an applied file — add `NNNN_<change>.sql`); `src/db/schema.ts`
 mirrors them for drizzle.
 
-| Table                  | Kind                                                                                        | Content                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| ---------------------- | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `vessel_state`         | table, GiST on `geom`                                                                       | latest position per MMSI (`geography(Point)`, SOG/COG/HDG, navstatus, predicted navstatus, source), `in_zone_ids uuid[]` (global and own-organization zones), `anomaly_streak` (capped at `ANOMALY_MIN_POSITIONS`) with `anomaly_streak_at` (time of its last counted position), `last_alerts jsonb` (last alert per type); written at most every `VESSEL_STATE_WRITE_INTERVAL_S` per vessel, on every position for transhipment candidates and on streak changes |
-| `track_points`         | hypertable (1 day chunks), compressed after 2 days (`segmentby mmsi`), retention **7 days** | positions of transhipment candidates and of vessels inside fishing zones only                                                                                                                                                                                                                                                                                                                                                                                     |
-| `transhipment_pairs`   | table, PK `(mmsi_a, mmsi_b)` with `mmsi_a < mmsi_b`                                         | accumulated priority, status `pending → in_progress → completed / failed`, queue time, first/last observation and the last observation of each vessel, claim, analyses, last result / error; pairs not observed for 7 days are pruned (pending ones too)                                                                                                                                                                                                          |
-| `transhipment_results` | hypertable on `start_at` (30 day chunks), retention **2 years**, append-only                | every positive analysis: window `start_at`/`end_at`, `detected_at`, pair, `event_id` of the occurrence, accuracy, average priority, `priority_distribution`, severity, `geography(Point)`, accumulated priority, observations, route sizes, `method_id`                                                                                                                                                                                                           |
-| `events`               | hypertable on `time` (7 day chunks), retention **2 years**                                  | one row per published alert: type, detector, severity (published / current), mmsi, related_mmsi, zone_id, `geography(Point)`, title, message, method_id, dedup_key, data, review `status` (`open`, `confirmed`, `dismissed`, `resolved`), `reviewed_by/at`, `note`, detector lifecycle `opened_at`, `last_seen_at` (event time of the latest signal), `resolved_at`, `resolution` (`{ code, reason, … }`)                                                         |
-| `zones`                | projection of `GEO`                                                                         | id, org (null = global), code, name, kind, `geography(Geometry)`, buffer, active, alert_on_enter, properties; applied only when newer, deletions are tombstones                                                                                                                                                                                                                                                                                                   |
-| `vessels`              | projection of `FLEET`                                                                       | id, mmsi, org (tenancy), name, imo, flag, type code, status; one live vessel per MMSI                                                                                                                                                                                                                                                                                                                                                                             |
-| `fishing_violations`   | table                                                                                       | historical illegal-fishing apprehensions (`pnpm seed`), with source, provenance note and `method_id`                                                                                                                                                                                                                                                                                                                                                              |
-| `events_tiles`         | view (geometry)                                                                             | events as `geometry(Point)` for an authority-only tile endpoint — **not** granted to `tiles_ro`                                                                                                                                                                                                                                                                                                                                                                   |
+| Table                  | Kind                                                                                        | Content                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vessel_state`         | table, GiST on `geom`                                                                       | latest position per MMSI (`geography(Point)`, SOG/COG/HDG, navstatus, predicted navstatus, source), `in_zone_ids uuid[]` (global and own-organization zones), `anomaly_streak` (capped at `ANOMALY_MIN_POSITIONS`) with `anomaly_streak_at` (time of its last counted position), `last_alerts jsonb` (last alert per type); written at most every `VESSEL_STATE_WRITE_INTERVAL_S` per vessel, on every position for transhipment candidates and on streak changes                                                                                               |
+| `track_points`         | hypertable (1 day chunks), compressed after 2 days (`segmentby mmsi`), retention **7 days** | positions of transhipment candidates and of vessels inside fishing zones only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `transhipment_pairs`   | table, PK `(mmsi_a, mmsi_b)` with `mmsi_a < mmsi_b`                                         | accumulated priority, status `pending → in_progress → completed / failed`, queue time, first/last observation and the last observation of each vessel, claim, analyses, last result / error; pairs not observed for 7 days are pruned (pending ones too)                                                                                                                                                                                                                                                                                                        |
+| `transhipment_results` | hypertable on `start_at` (30 day chunks), retention **2 years**, append-only                | every positive analysis: window `start_at`/`end_at`, `detected_at`, pair, `event_id` of the occurrence, accuracy, average priority, `priority_distribution`, severity, `geography(Point)`, accumulated priority, observations, route sizes, `method_id`                                                                                                                                                                                                                                                                                                         |
+| `events`               | hypertable on `time` (7 day chunks), retention **2 years**                                  | one row per published alert: type, detector, severity (published / current), mmsi, related_mmsi, zone_id, `geography(Point)`, title, message, method_id, dedup_key, data, review `status` (`open`, `confirmed`, `dismissed`, `resolved`), `reviewed_by/at`, `note`, detector lifecycle `opened_at`, `last_seen_at` (event time of the latest signal), `resolved_at`, `resolution` (`{ code, reason, … }`), `resolution_event_id` / `resolution_announced_at` (the `alert.resolved.v1` announcing the resolution and when JetStream stored it, migration `0003`) |
+| `zones`                | projection of `GEO`                                                                         | id, org (null = global), code, name, kind, `geography(Geometry)`, buffer, active, alert_on_enter, properties; applied only when newer, deletions are tombstones                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `vessels`              | projection of `FLEET`                                                                       | id, mmsi, org (tenancy), name, imo, flag, type code, status; one live vessel per MMSI                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `fishing_violations`   | table                                                                                       | historical illegal-fishing apprehensions (`pnpm seed`), with source, provenance note and `method_id`                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `events_tiles`         | view (geometry)                                                                             | events as `geometry(Point)` for an authority-only tile endpoint — **not** granted to `tiles_ro`                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 The review status (`status`) is kept apart from the detector lifecycle (`resolved_at`): the
 detector marks an `open` row `resolved` when the occurrence ends, but a reviewer's `confirmed` /
-`dismissed` verdict survives; `PATCH {status: "open"}` withdraws a verdict.
+`dismissed` verdict survives; `PATCH {status: "open"}` withdraws a verdict. A detector resolution
+keeps the id of the `alert.resolved.v1` that announces it (`resolution_event_id`, cleared when the
+occurrence reopens) until JetStream confirms it (`resolution_announced_at`, partial index
+`events_unannounced_idx` of the rows still waiting): an instance that crashes or loses its role
+within the alert cooldown no longer loses the announcement — the next active instance publishes
+it at once on activation with the same event id (kit 0.3.1 K6, `loadUnannounced`: the
+unannounced resolutions of the last day), and a re-raise afterwards opens a new occurrence.
 
 ## API
 
@@ -311,7 +318,7 @@ occurrence's resolution and carries `resolution.duplicateOf` (the alert it dupli
 | consumes  | `FLEET`        | `fleet.vessel.v1.<vesselId>`         | `fleet.vessel.upserted.v1`, `fleet.vessel.deleted.v1`                                                                                           | durable `surveillance-fleet`                                                                          | `vessels` table (tenancy, vessel names)                                                |
 | publishes | `ALERTS`       | `alert.v1.<type>.<mmsi>`             | `alert.raised.v1` (`domain: surveillance`; types `transhipment`, `anomaly`, `dark`, `geofence`, `fishing`; `data.messageKey` / `messageParams`) | `notification-alerts`                                                                                 | stored in `events` first; envelope id = alert id (JetStream dedup)                     |
 | publishes | `ALERTS`       | `alert.v1.<type>.<mmsi>`             | `alert.resolved.v1` (`alertId`, `dedupKey`, `openedAt`, `resolvedAt`, English `reason`, `data.code`)                                            | `notification-alerts` (resolves the inbox alert of the `dedupKey`)                                    | after the alert cooldown since the last raise; envelope id = `AlertResolution.eventId` |
-| publishes | `AUDIT`        | `audit.v1.surveillance`              | `audit.recorded.v1` (`surveillance_event.review`)                                                                                               | `auth-audit`                                                                                          | review trail                                                                           |
+| publishes | `AUDIT`        | `audit.v1.surveillance`              | `audit.recorded.v1` (`surveillance_event.review`, `labels.targetLabel` = `<type> — <vessel> (MMSI n)`)                                          | `auth-audit`                                                                                          | review trail                                                                           |
 
 Handlers are idempotent (spec §7.1): projections apply snapshots only when newer (deletions are
 tombstones), the persistence hook inserts with `ON CONFLICT DO NOTHING` and updates by alert id,
@@ -456,7 +463,11 @@ transhipment area) and vessels from the fleet service; without them the detector
   before its first position, raises nothing twice and resolves them; an active instance run as a
   child process — `test/support/service-process.ts` compiles `src/` with SWC into
   `node_modules/.cache` — is paused with `SIGSTOP` past the pinned TTL and resumed with `SIGCONT`:
-  it handles its buffered positions and opens no second occurrence or `alert.raised.v1`). Set
+  it deactivates (`aisits_events_consumer_deactivations_total{reason="paused"}` 1), handles none
+  of its buffered positions, ticks nothing before the server confirms the pin and publishes no
+  duplicate `alert.raised.v1` or `alert.resolved.v1`; an instance lost within a 300 s cooldown
+  after resolving an occurrence: the next active instance announces it at once on activation,
+  with the stored `resolution_event_id`, exactly once). Set
   `TESTCONTAINERS_RYUK_DISABLED=true` where Ryuk is unavailable; the global teardown stops the
   containers.
 
@@ -495,8 +506,12 @@ transhipment area) and vessels from the fleet service; without them the detector
   `aisits_detector_alerts_total{detector,severity}`, `aisits_detector_errors_total{detector,hook}`,
   `aisits_detector_skipped_total{detector,hook}`, `aisits_detector_positions_total{outcome}`,
   `aisits_detector_alert_resolutions_total{detector}`,
-  `aisits_detector_activations_total{outcome}`, and
-  `aisits_events_consumer_activations_total{consumer}` of the position consumer);
+  `aisits_detector_activations_total{outcome}`,
+  `aisits_events_consumer_activations_total{consumer}` and
+  `aisits_events_consumer_deactivations_total{consumer,reason}` of the position consumer — alert
+  on `reason="contact_lost"` (cut off from NATS) and `reason="paused"` (the process did not run for
+  half the pinned TTL); `aisits_events_consumed_total{outcome="returned"}` counts positions handed
+  back after a pause, not failures);
   domain metrics `aisits_surveillance_transhipment_observations_total`,
   `aisits_surveillance_transhipment_analyses_total{outcome}` (`illegal`, `clean`,
   `insufficient_data`, `failed`) and `aisits_surveillance_transhipment_pairs{status}`.
@@ -523,33 +538,40 @@ transhipment area) and vessels from the fleet service; without them the detector
     re-raise, even minutes after the resolution, is a new occurrence: the inbox gets `resolved`,
     then a new `raised`.
   - _An inbox alert stays open after the condition ended_: `alert.resolved.v1` waits for the
-    cooldown since the last raise (`ALERT_COOLDOWN_MIN`) and is cancelled by a re-raise within it;
-    a crash inside the window loses only the event (the `events` row is resolved). Notification
+    cooldown since the last raise (`ALERT_COOLDOWN_MIN`) and is cancelled by a re-raise within it.
+    After a crash or a lost role inside the window the next active instance announces it on
+    activation with the stored event id (rows waiting: `resolution_event_id IS NOT NULL AND
+resolution_announced_at IS NULL`; those older than a day are not announced). Notification
     must be on contracts 0.4 (older instances skip the type).
+  - _`No contact with the NATS server … deactivating`_ / _`This process did not run for … ms`_:
+    the active instance was cut off from NATS or paused for half the pinned TTL and gave its role
+    up (`aisits_events_consumer_deactivations_total{reason="contact_lost"|"paused"}`); a standby
+    takes over after the TTL, the instance returns as a standby by itself. Check the network to
+    NATS, CPU throttling and event-loop stalls.
   - _No transhipment analyses on a replica_: expected on standbys —
     `aisits_surveillance_transhipment_analyses_total` grows only on the instance consuming
     positions (`aisits_detector_positions_total` grows there too).
 - **Platform issues**: the workarounds of kit 0.2 are gone — the `AlertCoordinator` (reload after
   a 15 s pause, 2-minute tick gate) is replaced by the kit's activation (`loadOpen` reload,
-  `onActivated`, ticks only while active, `context.isActive()`) and, for the positions a paused
-  instance still handles, by the `AlertKeyLock` alignment of position transitions; `src/db/rows.ts`
-  by the kit's `rowDate` / `rowDateOrNull`, `app.get(ALERT_PERSISTENCE)` by
-  `app.get(DetectorEventsRepository)`, and resolutions of occurrences another instance ended are
-  `forget()` (no second `alert.resolved.v1`). Still open in kit 0.3 (reported): (1) an instance
-  cut off from NATS stays active (missed heartbeats do not deactivate it) while the server pins
-  another one after the TTL, so both may tick; (2) messages an exclusive consumer buffered across
-  a pause longer than the pinned TTL (`SIGSTOP`, a blocked event loop) are dispatched after it
-  with the old `Nats-Pin-Id`: the kit re-checks neither the pin nor reloads the open occurrences
-  before handling them, so the resumed instance acts as active on stale state until the server's
-  unpin notice arrives. The `AlertKeyLock` keeps `events` at one open occurrence per key in both
-  cases (the `events` hypertable cannot have a unique index on `dedup_key` alone); the resumed
-  instance may still publish a duplicate `alert.resolved.v1` of an occurrence both handled
-  (same `alertId`). Proposed kit fixes: deactivate an exclusive consumer after missed heartbeats
-  spanning the pinned TTL, and drop (nak) or re-check messages buffered across such a gap.
+  `onActivated`, ticks only while active, `context.isActive()`); `src/db/rows.ts` by the kit's
+  `rowDate` / `rowDateOrNull`, `app.get(ALERT_PERSISTENCE)` by `app.get(DetectorEventsRepository)`,
+  and resolutions of occurrences another instance ended are `forget()` (no second
+  `alert.resolved.v1`). The two problems this service reported against kit 0.3.0 are fixed in kit
+  0.3.1: an active instance **cut off from NATS** gives its pin up within
+  `pinContactTimeoutMs(pinnedTtlMs)` (half the 30 s TTL) without server contact (reason
+  `contact_lost`), before the server pins another instance, and its ticks stop at once; messages
+  an exclusive consumer **buffered across a pause** (`SIGSTOP`, a blocked event loop; reason
+  `paused`) are returned — or, once their ack deadline passed, left to the server's redelivery —
+  instead of being dispatched under the old `Nats-Pin-Id`, and the instance asks the server
+  whether it still holds the pin; when it does, the activation reload (`loadOpen`, `onActivated`)
+  runs before any dispatch. The `AlertKeyLock` alignment stays: it still covers a handler that was
+  running when the process stopped or the link went silent, and keeps `events` at one open
+  occurrence per key (the `events` hypertable cannot have a unique index on `dedup_key` alone).
 - **Known limitations**
   - Detector state is per instance: replicas give failover, not throughput (exclusive consumer).
-  - A crash between a resolution and the end of its cooldown loses that `alert.resolved.v1` (the
-    `events` row is resolved; the inbox alert stays open until resolved by hand).
+  - A resolution waiting for its cooldown when the instance crashes is announced by the next
+    active instance only (a single replica: when it is started again) and only within a day of
+    the resolution (kit 0.3.1 K6, `loadUnannounced`).
   - After a takeover the transhipment candidate search also reads `vessel_state` for one
     neighbour window (the in-memory index missed the previous instance's positions).
   - After a restart the transhipment candidate search also reads `vessel_state` (`ST_DWithin`)

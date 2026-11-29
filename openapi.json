@@ -979,7 +979,7 @@
   "info": {
     "title": "AIS Maritime Intelligence — AIS ITS Surveillance Service",
     "description": "Illegal-activity analytics on the Detector SDK: illegal transhipment, navstatus anomaly, dark vessels, geofence violations and fishing loitering",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "contact": {}
   },
   "tags": [

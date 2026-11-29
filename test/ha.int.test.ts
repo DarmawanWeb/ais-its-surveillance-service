@@ -262,14 +262,20 @@ describe('replicas: active instance, hot standby and takeover', () => {
 /**
  * An active instance paused for longer than the pinned TTL (`SIGSTOP`, like
  * a hung process): the standby takes over and raises the positions
- * redelivered to it. Once the paused instance resumes, it still handles the
- * positions it had buffered under its old pin, with the occurrences it held
- * before the pause (the kit neither re-checks the pin nor reloads them). Its
- * raises run through the `AlertKeyLock`, which adopts the standby's
- * occurrences: one row and one `alert.raised.v1` per key.
+ * redelivered to it. Kit 0.3.1 (K2): once the paused instance resumes, it
+ * notices the pause (`paused`), hands the positions it had buffered back
+ * instead of handling them under its old pin, asks the server whether it
+ * still holds the pin (it does not) and stays a standby: it handles none of
+ * them, ticks nothing, raises and resolves nothing, so there is one row, one
+ * `alert.raised.v1` and — once the vessels leave — one `alert.resolved.v1`
+ * per key, all from the standby.
  */
 describe('replicas: an active instance paused past the pinned TTL', () => {
-  const env = { NATS_DURABLE_PREFIX: `hap${Date.now().toString(36)}-` };
+  const env = {
+    NATS_DURABLE_PREFIX: `hap${Date.now().toString(36)}-`,
+    // Resolutions are announced at once: a duplicate would show at once too.
+    ALERT_COOLDOWN_MIN: '0',
+  };
   const marker = uniqueMmsi();
   let zone: ZoneSnapshotV1;
   let paused: ServiceProcess | undefined;
@@ -329,7 +335,7 @@ describe('replicas: an active instance paused past the pinned TTL', () => {
   });
 
   it(
-    'opens each occurrence once when the paused instance handles its buffered positions',
+    'hands its buffered positions back after SIGCONT and acts on none of them',
     { timeout: 240_000 },
     async () => {
       if (paused === undefined || standby === undefined)
@@ -353,9 +359,17 @@ describe('replicas: an active instance paused past the pinned TTL', () => {
         { timeoutMs: 60_000, message: 'The process did not handle the marker' },
       );
       expect(standby.app.get(DetectorRegistry).active).toBe(false);
-      const handledBefore = await child.metric(
-        'aisits_detector_positions_total',
-      );
+      const before = {
+        positions: await child.metric('aisits_detector_positions_total'),
+        alerts: await child.metric('aisits_detector_alerts_total'),
+        resolutions: await child.metric(
+          'aisits_detector_alert_resolutions_total',
+        ),
+        activations: await child.metric(
+          'aisits_detector_activations_total',
+          'outcome="completed"',
+        ),
+      };
 
       const vessels = [uniqueMmsi(), uniqueMmsi(), uniqueMmsi()];
       const keys = vessels.map((mmsi) => `geofence:${mmsi}:${zone.id}`);
@@ -385,17 +399,42 @@ describe('replicas: an active instance paused past the pinned TTL', () => {
       expect(standby.app.get(DetectorRegistry).active).toBe(true);
 
       child.resume();
-      // The resumed process handles the positions it had buffered …
+      // The resumed process notices the pause and gives its role up …
       await waitFor(
         async () =>
-          (await child.metric('aisits_detector_positions_total')) >=
-          handledBefore + vessels.length,
+          (await child.metric(
+            'aisits_events_consumer_deactivations_total',
+            'reason="paused"',
+          )) >= 1,
         {
           timeoutMs: 30_000,
-          message: 'The resumed process did not handle its buffered positions',
+          message: 'The resumed process did not deactivate',
         },
       );
-      // … and adopts the standby's occurrences instead of raising them again.
+      // … and acts on none of its buffered positions: no evaluation, no
+      // tick effect, no second activation (the server pins the standby).
+      await sleep(5_000);
+      expect(
+        await child.metric(
+          'aisits_events_consumer_deactivations_total',
+          'reason="paused"',
+        ),
+      ).toBe(1);
+      expect(await child.metric('aisits_detector_positions_total')).toBe(
+        before.positions,
+      );
+      expect(await child.metric('aisits_detector_alerts_total')).toBe(
+        before.alerts,
+      );
+      expect(
+        await child.metric('aisits_detector_alert_resolutions_total'),
+      ).toBe(before.resolutions);
+      expect(
+        await child.metric(
+          'aisits_detector_activations_total',
+          'outcome="completed"',
+        ),
+      ).toBe(before.activations);
       for (const [index, key] of keys.entries()) {
         const rows = await rowsOf(key);
         expect(rows, key).toHaveLength(1);
@@ -405,7 +444,8 @@ describe('replicas: an active instance paused past the pinned TTL', () => {
         );
       }
 
-      // The vessels leave: the active instance (the standby) ends every row.
+      // The vessels leave: the active instance (the standby) ends every row
+      // and announces each end once (cooldown 0).
       await fixtures.positions(
         vessels.map((mmsi) => ({
           mmsi,
@@ -424,6 +464,145 @@ describe('replicas: an active instance paused past the pinned TTL', () => {
         },
         { timeoutMs: 30_000, message: 'The occurrences were not resolved' },
       );
+      for (const mmsi of vessels)
+        await waitFor(
+          async () =>
+            (await fixtures.resolvedEvents('geofence', mmsi)).length === 1,
+          { timeoutMs: 30_000, message: `No alert.resolved.v1 of ${mmsi}` },
+        );
+      await sleep(3_000);
+      for (const mmsi of vessels)
+        expect(await fixtures.resolvedEvents('geofence', mmsi)).toHaveLength(1);
+      expect(
+        await child.metric('aisits_detector_alert_resolutions_total'),
+      ).toBe(before.resolutions);
+    },
+  );
+});
+
+/**
+ * Kit 0.3.1 (K6): the active instance ends an occurrence and crashes within
+ * the alert cooldown, before announcing it. The `events` row keeps the
+ * resolution's event id; the next active instance announces it at once on
+ * activation, with that id, exactly once.
+ */
+describe('replicas: a resolution left unannounced by a crash within the cooldown', () => {
+  const env = {
+    NATS_DURABLE_PREFIX: `hak${Date.now().toString(36)}-`,
+    ALERT_COOLDOWN_MIN: '5',
+  };
+  const vessel = uniqueMmsi();
+  let zone: ZoneSnapshotV1;
+  let crashed: ServiceProcess | undefined;
+  let next: TestService | undefined;
+
+  beforeAll(async () => {
+    const infra = inject('infra');
+    zone = makeTestZone({
+      kind: 'restricted',
+      alertOnEnter: true,
+      name: 'Crashed instance zone',
+      geometry: square(118, -5),
+    });
+    // The zone and the vessel's entry and exit are in the backlog of the
+    // durable before any replica runs: the process handles them first.
+    await publishWithoutApp(infra.natsUrl, [
+      makeEnvelope({
+        type: EVENT_TYPES.GEO_ZONE_UPSERTED,
+        source: SERVICE.name,
+        data: zone,
+      }),
+      ...[
+        { lat: -4.95, time: minutesAgo(3) },
+        { lat: -5.5, time: minutesAgo(2) },
+      ].map(({ lat, time }) =>
+        makeEnvelope({
+          type: EVENT_TYPES.AIS_POSITION_RECORDED,
+          source: SERVICE.name,
+          data: positionPayload({
+            mmsi: vessel,
+            lat,
+            lon: 118.05,
+            sog: 5,
+            time,
+          }),
+        }),
+      ),
+    ]);
+    crashed = await startServiceProcess({
+      ...env,
+      DATABASE_URL: infra.databaseUrl,
+      NATS_URL: infra.natsUrl,
+      DB_MIGRATE_ON_BOOT: 'true',
+      DETECTORS: 'geofence',
+    });
+  });
+
+  afterAll(async () => {
+    await crashed?.stop();
+    await next?.app.close();
+  });
+
+  it(
+    'is announced by the next active instance on activation with the stored event id',
+    { timeout: 240_000 },
+    async () => {
+      if (crashed === undefined) throw new Error('process not started');
+      const child = crashed;
+      await waitFor(
+        async () =>
+          (await child.metric('aisits_detector_alert_resolutions_total')) >= 1,
+        {
+          timeoutMs: 60_000,
+          message: 'The process did not end the occurrence',
+        },
+      );
+      await child.kill();
+
+      const service = await startTestService(env, { DETECTORS: 'geofence' });
+      next = service;
+      const fixtures = new Fixtures(service.app);
+      const [row] = await fixtures.rows<{
+        id: string;
+        resolved_at: Date | null;
+        resolution_event_id: string | null;
+        resolution_announced_at: Date | null;
+      }>(
+        'SELECT id, resolved_at, resolution_event_id, resolution_announced_at FROM events WHERE dedup_key = $1',
+        [`geofence:${vessel}:${zone.id}`],
+      );
+      expect(row?.resolved_at).not.toBeNull();
+      expect(row?.resolution_event_id).toEqual(expect.any(String));
+      expect(row?.resolution_announced_at).toBeNull();
+      // Raised, but its end waited for the 5-minute cooldown when the process died.
+      expect(await fixtures.resolvedEvents('geofence', vessel)).toEqual([]);
+
+      // A position pins the new instance once the dead one's pin lapsed.
+      await fixtures.positions([
+        { mmsi: uniqueMmsi(), lat: -6, lon: 118, sog: 3, time: minutesAgo(1) },
+      ]);
+      await waitFor(
+        async () =>
+          (await fixtures.resolvedEvents('geofence', vessel)).length === 1,
+        {
+          timeoutMs: 120_000,
+          intervalMs: 1_000,
+          message: 'The next active instance did not announce the resolution',
+        },
+      );
+      const [resolution] = await fixtures.resolvedEvents('geofence', vessel);
+      expect(resolution).toMatchObject({ alertId: row?.id });
+      expect(resolution?.id).toBe(row?.resolution_event_id);
+      await waitFor(async () => {
+        const [stored] = await fixtures.rows<{
+          resolution_announced_at: Date | null;
+        }>('SELECT resolution_announced_at FROM events WHERE id = $1', [
+          row?.id,
+        ]);
+        return stored?.resolution_announced_at !== null;
+      });
+      await sleep(2_000);
+      expect(await fixtures.resolvedEvents('geofence', vessel)).toHaveLength(1);
     },
   );
 });
